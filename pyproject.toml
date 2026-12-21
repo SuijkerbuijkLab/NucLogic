@@ -52,6 +52,7 @@ only-include = [
     "utils/measure_dilated.py",
     "utils/napari_slider_plugin.py",
     "utils/watershed_segmenter.py",
+    "utils/oirfile.py",
 ]
 
 [tool.hatch.build.targets.wheel.sources]
@@ -72,6 +73,7 @@ only-include = [
     "utils/measure_dilated.py",
     "utils/napari_slider_plugin.py",
     "utils/watershed_segmenter.py",
+    "utils/oirfile.py",
     "README.md",
     "LICENSE",
 ]

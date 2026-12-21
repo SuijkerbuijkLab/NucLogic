@@ -58,6 +58,7 @@ NucLogic reads 3D and 4D imaging data in the following formats:
 | Nikon* | `.nd2` |
 | Zeiss* | `.czi`, `.lsm` |
 | Leica* | `.lif` |
+| Olympus/Evident | `.oir` |
 | OME-Zarr / NGFF | `.zarr`, `.ome.zarr` |
 | MetaMorph | `.nd`, `.STK (per channel)` |
 

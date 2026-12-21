@@ -48,6 +48,7 @@ def crop(
     model,
     nuclei=2,
     name="projXY_tracked",
+    save_fov=False,
 ):
 
     # Convert movie to 8 bit for meta SAM
@@ -90,6 +91,8 @@ def crop(
     cropped_movie = []
     max_dims = [0, 0, 0, 0]
     w_cache = {}  # KNN spatial weights reused across rows/frames (keyed by row length)
+    fov_rows = []
+    Z, Y, X = movie.shape[2:]
 
     # Loop over every frame in the movie to crop that frame.
     with alive_bar(timepoints, title="Croppping frames") as bar:
@@ -145,7 +148,9 @@ def crop(
             current_block = [z_vals_sorted[0]]
 
             for i in range(1, len(z_vals_sorted)):
-                if z_vals_sorted[i] - z_vals_sorted[i - 1] <= 6:
+                # 15, not 6: a lumen can dip Moran's I over ~10 slices mid-organoid,
+                # which used to split the organoid and crop off its upper half.
+                if z_vals_sorted[i] - z_vals_sorted[i - 1] <= 15:
                     current_block.append(z_vals_sorted[i])
                 else:
                     if len(current_block) > len(max_block):
@@ -158,6 +163,34 @@ def crop(
 
             slice_min = max(min(max_block) - 2, 0)
             slice_max = min(max(max_block) + 2, ref.shape[0])
+
+            # Z edge contact uses all kept rows, not only the cropped block: a fragment
+            # split off from the block can be the part that leaves the stack. A lost
+            # organoid (empty mask, bbox reused from the previous frame) counts as out.
+            found = coordsXY[0].size > 0
+            cy, cx = ndimage.center_of_mass(maskXY) if found else (np.nan, np.nan)
+            touches_xy = row_min == 0 or col_min == 0 or row_max == Y or col_max == X
+            touches_z = z_vals_sorted[0] == 0 or z_vals_sorted[-1] == Z - 1
+            fov_rows.append({
+                "timepoint": frame,
+                "time_h": frame * time_interval,
+                "centroid_z": (min(max_block) + max(max_block)) / 2,
+                "centroid_y": cy,
+                "centroid_x": cx,
+                "bbox_z_min": min(max_block),
+                "bbox_z_max": max(max_block) + 1,
+                "bbox_y_min": row_min,
+                "bbox_y_max": row_max,
+                "bbox_x_min": col_min,
+                "bbox_x_max": col_max,
+                "fov_z": Z,
+                "fov_y": Y,
+                "fov_x": X,
+                "organoid_found": found,
+                "touches_xy_edge": bool(touches_xy),
+                "touches_z_edge": bool(touches_z),
+                "out_of_fov": bool(touches_xy or touches_z or not found),
+            })
 
             # This time, crop the frame of the movie on all channels using corrext XYZ
             cropped_image = as_numpy(
@@ -181,6 +214,11 @@ def crop(
                 max_dims[i] = max(max_dims[i], cropped_image_masked.shape[i])
 
             bar()
+
+    if save_fov:
+        pd.DataFrame(fov_rows).to_csv(
+            os.path.join(os.path.dirname(input_file), f"{name}_fov.csv"), index=False
+        )
 
     cropped_movie = [pad_to_shape(stack, max_dims) for stack in cropped_movie]
     cropped_movie = np.stack(cropped_movie, axis=0)

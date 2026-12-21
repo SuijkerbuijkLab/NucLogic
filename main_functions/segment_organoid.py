@@ -12,7 +12,7 @@ from utils.voxel_size import resolve_voxel_size
 import os
 import re
 import sys
-from utils.segment import segment, segment_3d
+from utils.segment import downscale_xy, segment, segment_3d, upscale_xy
 from utils.stitch_3d import stitch_3d
 from utils.properties_mask import properties_mask
 from utils.find_input_file import find_input_file
@@ -40,6 +40,7 @@ def segment_organoid(
     segmentation_method="nuclogic",  # "nuclogic", "cellpose_3d" or "watershed"
     flow3d_smooth=0.4,  # Cellpose 3D mode only
     watershed_settings=None,  # WatershedSegmenter keyword arguments, watershed only
+    downscale=1,  # Shrink XY this many times for Cellpose; masks are scaled back afterwards
 ):
     nuclei_channels = []
 
@@ -97,8 +98,13 @@ def segment_organoid(
 
         if segmentation_method == "cellpose_3d":
             # Cellpose segments the whole stack in 3D itself, so no NucLogic stitching
-            anisotropy = voxel_size[0] / voxel_size[2] if voxel_size[2] else 1.0
-            segmented_stack_stitched = segment_3d(frame_nuclei, cell_model, anisotropy, flow3d_smooth)
+            anisotropy = voxel_size[0] / (voxel_size[2] * downscale) if voxel_size[2] else 1.0
+            segmented_stack_stitched = segment_3d(
+                downscale_xy(frame_nuclei, downscale), cell_model, anisotropy, flow3d_smooth
+            )
+            segmented_stack_stitched = upscale_xy(
+                segmented_stack_stitched, downscale, frame_nuclei.shape
+            )
         else:
             if segmentation_method == "watershed":
                 from utils.watershed_segmenter import WatershedSegmenter
@@ -111,7 +117,9 @@ def segment_organoid(
                 # stdout silenced to stop printing random stuff
                 old_stdout = sys.stdout  # backup current stdout
                 sys.stdout = open(os.devnull, "w")
-                segmented_stack = segment(frame_nuclei, cell_model)
+                segmented_stack = segment(downscale_xy(frame_nuclei, downscale), cell_model)
+                # Scaled back before stitching, whose distance thresholds are in full-resolution pixels
+                segmented_stack = upscale_xy(segmented_stack, downscale, frame_nuclei.shape)
 
                 sys.stdout = old_stdout  # reset old stdout
         # print(segmented_stack.shape, np.unique(segmented_stack))

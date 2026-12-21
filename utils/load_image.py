@@ -33,6 +33,7 @@ importing this module stays cheap for app startup.
 import contextlib
 import io
 import os
+import threading
 import warnings
 from datetime import datetime
 
@@ -50,6 +51,7 @@ SUPPORTED_EXTENSIONS = (
     ".nd2",
     ".czi",
     ".lif",
+    ".oir",
     ".zarr",
 )
 
@@ -646,6 +648,9 @@ def _ims_time_interval_hours(path):
     return 1.0
 
 
+_QUIET_LOCK = threading.RLock()
+
+
 @contextlib.contextmanager
 def _quiet_ims():
     """Silence imaris_ims_file_reader's console noise.
@@ -654,7 +659,10 @@ def _quiet_ims():
     while scanning metadata for every resolution level -- including the
     downsampled ones the pipeline never reads.
     """
-    with warnings.catch_warnings(), contextlib.redirect_stdout(io.StringIO()):
+    # redirect_stdout/catch_warnings swap process globals; dask reads chunks
+    # from several threads, and overlapping swaps can leave sys.stdout stuck
+    # on a StringIO (all later output, incl. the log tee, lost).
+    with _QUIET_LOCK, warnings.catch_warnings(), contextlib.redirect_stdout(io.StringIO()):
         warnings.filterwarnings(
             "ignore", message=r"Histogram(Max|Min) value is not present"
         )
@@ -1085,6 +1093,55 @@ def _load_lif(path, lazy, all_positions=False, position=None):
     return _load_scenes(path, lazy, all_positions, position, count, read_scene)
 
 
+# ── Olympus/Evident .oir (vendored oirfile) ───────────────────────────────────
+
+
+def _load_oir(path, lazy, all_positions=False, position=None):
+    from .oirfile import OirFile
+
+    path = str(path)
+    with OirFile(path) as oir:
+        sizes, dtype = dict(oir.sizes), oir.dtype
+        scales, units = oir.coord_scales, oir.coord_units
+        timestamps = oir.timestamps
+
+    extra = {axis: n for axis, n in sizes.items() if axis not in "TCZYX" and n > 1}
+    if extra:
+        described = ", ".join(f"{axis}={n}" for axis, n in extra.items())
+        raise ValueError(
+            f"{os.path.basename(path)} has extra axes ({described}); line scans "
+            f"and spectral (lambda) OIR acquisitions are not supported."
+        )
+
+    voxel_size, metadata_missing = _calibration(tuple(
+        _scale_to_um(scales[axis], units.get(axis)) if axis in scales else 0.0
+        for axis in "ZYX"
+    ))
+    time_interval = 1.0
+    if timestamps is not None and len(timestamps) > 1 and "T" in sizes:
+        # Timestamps are per TZ frame; the step between timepoints is every n_z.
+        step = float(timestamps[sizes.get("Z", 1)] - timestamps[0])
+        time_interval = _time_to_hours(step, "s") if step > 0 else 1.0
+
+    def read():
+        with OirFile(path) as oir:
+            return oir.asarray()
+
+    # oirfile can only read the whole file, so the lazy array is one chunk that
+    # is read on first use.
+    if lazy:
+        import dask
+        import dask.array as da
+
+        shape = tuple(sizes.values())
+        data = da.from_delayed(dask.delayed(read)(), shape=shape, dtype=dtype)
+    else:
+        data = read()
+
+    data = _to_tczyx(data, "".join(sizes), _canonical_order(all_positions))
+    return data, voxel_size, time_interval, metadata_missing
+
+
 # ── OME-Zarr / NGFF ───────────────────────────────────────────────────────────
 
 
@@ -1179,6 +1236,7 @@ _LOADERS = {
     ".nd2": _load_nd2,
     ".czi": _load_czi,
     ".lif": _load_lif,
+    ".oir": _load_oir,
     ".zarr": _load_ome_zarr,
     ".ome.zarr": _load_ome_zarr,
 }
