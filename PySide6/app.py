@@ -4082,7 +4082,9 @@ class SegmentationWorker(QThread):
                     os.path.dirname(os.path.dirname(__file__)), "models"
                 )
                 organoid_model = build_sam2_video_predictor(
-                    os.path.join(model_path, "sam2.1_hiera_s.yaml"),
+                    # Config inside the sam2 package: hydra strips the leading "/" of
+                    # absolute paths, so they fail on macOS and Linux
+                    "configs/sam2.1/sam2.1_hiera_s.yaml",
                     os.path.join(model_path, "sam2.1_hiera_small.pt"),
                     device=get_device(),  # SAM 2 defaults to CUDA and crashes without it
                 )
