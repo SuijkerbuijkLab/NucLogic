@@ -8,7 +8,9 @@ from utils.load_image import ims_acquisition_start, load_image
 from utils.save_as_ims import save_as_ims
 from utils.save_as_tiff import save_as_tiff
 from utils.voxel_size import resolve_voxel_size
+import glob
 import numpy as np
+import pandas as pd
 
 
 def crop_sample(
@@ -19,6 +21,7 @@ def crop_sample(
     manual_fixed=False,
     fixed_only=False,
     user_voxel_size=None,
+    save_fov=False,
 ):
 
     nuclei_channels = []
@@ -69,6 +72,7 @@ def crop_sample(
             model=organoid_model,
             nuclei=nuclei_channels,
             name=name,
+            save_fov=save_fov,
         )
 
     if save_as == ".ims":
@@ -101,3 +105,50 @@ def crop_sample(
         )
 
     return True
+
+
+def summarise_fov(sample_dirs, out_dir):
+    """Combine the per-sample <name>_fov.csv files into fov_per_timepoint.csv and
+    fov_summary.csv in out_dir. Returns the summary path, or None if no sample has one."""
+
+    def first(df, col):
+        hit = df[df[col]]
+        return (hit["timepoint"].iloc[0], hit["time_h"].iloc[0]) if len(hit) else (None, None)
+
+    per_timepoint, summary = [], []
+    for sample_dir in sample_dirs:
+        files = glob.glob(os.path.join(sample_dir, "*_fov.csv"))
+        if not files:
+            print(f"No field-of-view data for {sample_dir}, left out of the FOV summary.")
+            continue
+        df = pd.read_csv(files[0]).sort_values("timepoint")
+        df.insert(0, "sample", os.path.basename(os.path.normpath(sample_dir)))
+        per_timepoint.append(df)
+
+        out_t, out_h = first(df, "out_of_fov")
+        xy_t, xy_h = first(df, "touches_xy_edge")
+        z_t, z_h = first(df, "touches_z_edge")
+        summary.append({
+            "sample": df["sample"].iloc[0],
+            "n_timepoints": len(df),
+            "time_interval_h": df["time_h"].iloc[1] - df["time_h"].iloc[0] if len(df) > 1 else None,
+            "in_fov_whole_movie": out_t is None,
+            "first_out_timepoint": out_t,
+            "first_out_time_h": out_h,
+            "first_xy_out_timepoint": xy_t,
+            "first_xy_out_time_h": xy_h,
+            "first_z_out_timepoint": z_t,
+            "first_z_out_time_h": z_h,
+            "n_timepoints_out_of_fov": int(df["out_of_fov"].sum()),
+        })
+
+    if not summary:
+        return None
+    pd.concat(per_timepoint).to_csv(os.path.join(out_dir, "fov_per_timepoint.csv"), index=False)
+    summary_path = os.path.join(out_dir, "fov_summary.csv")
+    summary = pd.DataFrame(summary)
+    # Nullable ints so timepoints stay "11" instead of "11.0" next to empty cells
+    for col in ("first_out_timepoint", "first_xy_out_timepoint", "first_z_out_timepoint"):
+        summary[col] = summary[col].astype("Int64")
+    summary.to_csv(summary_path, index=False)
+    return summary_path

@@ -147,9 +147,9 @@ def save_as_ims(
         color_infos,  # ColorInfos
         False,  # adjust_color_range
     )
-    try:
-        converter.Destroy()
-    except OSError as e:
-        print("Warning: cleanup failed — continuing anyway")
+    # Not converter.Destroy(): it frees the converter and then reads its last error
+    # from the freed pointer (use-after-free in PyImarisWriter), which randomly
+    # raised access violations and could hang the run. Free it without that check.
+    converter.mcdll.bpImageConverterC_Destroy(converter.mImageConverterPtr)
 
     print(f"✅ Wrote IMS file: {output_filename}")

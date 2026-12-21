@@ -164,6 +164,7 @@ check("ome.zarr beats zarr", extension_of("a.ome.zarr") == ".ome.zarr")
 check("zarr dir trailing slash", extension_of("a.zarr/") == ".zarr")
 check("uppercase", is_supported("A.TIF") is True)
 check("lif is supported", is_supported("a.lif") is True)
+check("oir is supported", is_supported("a.oir") is True)
 check("unsupported", is_supported("a.png") is False)
 
 print("\n== implausible voxel size warning ==")

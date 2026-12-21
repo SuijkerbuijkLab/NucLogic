@@ -27,7 +27,7 @@ from utils.file_to_folder import file_to_folder
 from utils.load_model import CELLPOSE_SAM_MODEL_NAME
 from utils.load_image import SUPPORTED_EXTENSIONS, is_supported, load_image
 from utils.split_positions import scan_directory, split_file
-from utils.voxel_size import parse_override
+from utils.voxel_size import parse_override, resolve_voxel_size
 from utils.merge_nd import merge_file, scan_directory as scan_nd_directory
 from utils.update_checker import UpdateChecker, _read_local_version
 from utils.updater import Updater
@@ -457,8 +457,12 @@ class MainWindow(QMainWindow):
 
     def _get_samples(self, dir_name):
         """Get list of subdirectories (samples)"""
+        # Hidden folders (e.g. Imaris's .imaris_cache) hold no samples
         return sorted(
-            (d for d in os.listdir(dir_name) if os.path.isdir(os.path.join(dir_name, d))),
+            (
+                d for d in os.listdir(dir_name)
+                if not d.startswith(".") and os.path.isdir(os.path.join(dir_name, d))
+            ),
             key=lambda d: [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", d.lower())],
         )
 
@@ -883,10 +887,12 @@ class MainWindow(QMainWindow):
             "Phenotype/cell-type calling only",
             "Statistics only",
             "Statistics + phenotype/cell-type calling",
+            "Cropping only",
         ])
         layout.addWidget(self.run_mode_combo)
         layout.addWidget(self._info_label(
-            "Controls which pipeline steps run — non-full-pipeline modes skip cropping & segmentation and only work on already-segmented samples"
+            "Controls which pipeline steps run — non-full-pipeline modes skip cropping & segmentation and only work on already-segmented samples.\n"
+            "Cropping only: crops the samples and stops (no segmentation)."
         ))
         layout.addStretch()
         return layout
@@ -1396,6 +1402,18 @@ class MainWindow(QMainWindow):
         self.manual_crop_fixed_checkbox.setChecked(False)
         sub_layout.addWidget(self.manual_crop_fixed_checkbox)
 
+        fov_row = QHBoxLayout()
+        self.save_fov_checkbox = QCheckBox("Save field-of-view CSVs (timelapses)")
+        self.save_fov_checkbox.setChecked(False)
+        fov_row.addWidget(self.save_fov_checkbox)
+        fov_row.addWidget(self._info_label(
+            "Writes <name>_fov.csv per sample (organoid centroid, bounding box and edge contact "
+            "per timepoint), plus fov_per_timepoint.csv and fov_summary.csv in the loaded folder.\n"
+            "Touching the XY or Z edge of the image counts as out of the field of view."
+        ))
+        fov_row.addStretch()
+        sub_layout.addLayout(fov_row)
+
         combo_row = QHBoxLayout()
         combo_row.setContentsMargins(0, 2, 0, 0)
         combo_row.addWidget(QLabel("Save cropped files as:"))
@@ -1696,6 +1714,7 @@ class MainWindow(QMainWindow):
         model_layout.setContentsMargins(0, 0, 0, 0)
         self.model_settings_widget.setLayout(model_layout)
         self.advanced_layout.addWidget(self.model_settings_widget)
+        self.advanced_layout.addWidget(self._create_downscale_settings())
         self.advanced_layout.addWidget(self._create_cellpose_3d_settings())
         self.advanced_layout.addWidget(self._create_watershed_settings())
 
@@ -1802,9 +1821,28 @@ class MainWindow(QMainWindow):
     def _update_segmentation_method_settings(self, *_):
         method = self._segmentation_method()
         self.model_settings_widget.setVisible(method != "watershed")
+        self.downscale_widget.setVisible(method != "watershed")  # watershed already downscales itself
         self.stitching_settings_widget.setVisible(method != "cellpose_3d")
         self.cellpose_3d_settings_widget.setVisible(method == "cellpose_3d")
         self.watershed_settings_widget.setVisible(method == "watershed")
+
+    def _create_downscale_settings(self):
+        self.downscale_widget = QWidget()
+        row = QHBoxLayout(self.downscale_widget)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(QLabel("Downscale images for segmentation:"))
+        self.downscale_combo = QComboBox()
+        for label, factor in (("Off", 1), ("2x", 2), ("3x", 3), ("4x", 4)):
+            self.downscale_combo.addItem(label, factor)
+        row.addWidget(self.downscale_combo)
+        row.addWidget(self._info_label(
+            "Shrinks the images in XY (not Z) before Cellpose, which makes segmentation faster.\n"
+            "The segmentation is scaled back afterwards, and all measurements use the original images.\n"
+            "Higher value → faster, but coarser nucleus outlines, and small nuclei can be missed.\n"
+            "Mainly useful on slower computers, or for images with large nuclei (in pixels)."
+        ))
+        row.addStretch()
+        return self.downscale_widget
 
     def _create_cellpose_3d_settings(self):
         self.cellpose_3d_settings_widget = QWidget()
@@ -2343,6 +2381,12 @@ class MainWindow(QMainWindow):
             return
         crop_mode = self._crop_mode()
         do_crop_sample = crop_mode != "none"
+        cropping_only = self.run_mode_combo.currentText() == "Cropping only"
+        if cropping_only and not do_crop_sample:
+            self.segmentation_error("Cropping only needs cropping enabled.")
+            return
+        save_fov = do_crop_sample and self.save_fov_checkbox.isChecked()
+        self._run_save_fov = save_fov
         manual_crop_fixed = self.manual_crop_fixed_checkbox.isChecked()
         save_crop_as = self.save_crop_as.currentText()
         save_frames = self.save_frames_checkbox.isChecked()
@@ -2453,6 +2497,9 @@ class MainWindow(QMainWindow):
             segmentation_method=segmentation_method,
             flow3d_smooth=flow3d_smooth,
             watershed_settings=watershed_settings,
+            downscale=self.downscale_combo.currentData(),
+            cropping_only=cropping_only,
+            save_fov=save_fov,
         )
         self.worker.progress_updated.connect(self.progressbar.setValue)
         self.worker.finished.connect(self.segmentation_finished)
@@ -2500,6 +2547,18 @@ class MainWindow(QMainWindow):
         else:
             self.segmentation_summary_label.setStyleSheet("color: #44BB44;")
             summary_text = f"Segmented {total} samples.\nSegmentation completed at {finish_time} (took {minutes}m {seconds}s)"
+        if getattr(self, "_run_save_fov", False):
+            # Summarised here, not in the worker, so a stop-and-continue run still covers all samples.
+            try:
+                from main_functions.crop_sample import summarise_fov
+
+                fov_path = summarise_fov(self.get_sample_path_list(), self.path_text.text())
+                summary_text += (
+                    f"\nField-of-view summary: {fov_path}" if fov_path
+                    else "\nNo field-of-view data found (timelapses only)."
+                )
+            except Exception as e:
+                summary_text += f"\nField-of-view summary failed: {e}"
         self.segmentation_summary_label.setText(summary_text)
         self.segmentation_summary_label.setVisible(True)
         self._refresh_failures_label()
@@ -2661,12 +2720,14 @@ class MainWindow(QMainWindow):
             ],
             "crop_mode": self._crop_mode(),
             "manual_crop_fixed": self.manual_crop_fixed_checkbox.isChecked(),
+            "save_fov": self.save_fov_checkbox.isChecked(),
             "save_crop_as": self.save_crop_as.currentText(),
             "run_mode": self.run_mode_combo.currentText(),
             "breaking_threshold": self.breaking_threshold_input.text(),
             "size_2d_filter_multiplier": self.size_2d_filter_input.text(),
             "segmentation_method": self._segmentation_method(),
             "flow3d_smooth": self.flow3d_smooth_input.text(),
+            "downscale": self.downscale_combo.currentText(),
             "watershed_diameter": self.ws_diameter_input.text(),
             "watershed_k_object": self.ws_k_object_input.text(),
             "watershed_min_rel_contrast": self.ws_min_rel_contrast_input.text(),
@@ -2778,6 +2839,7 @@ class MainWindow(QMainWindow):
             "none": self.no_crop_radio,
         }.get(crop_mode, self.crop_new_radio).setChecked(True)
         _set_check(self.manual_crop_fixed_checkbox, "manual_crop_fixed")
+        _set_check(self.save_fov_checkbox, "save_fov")
         _set_combo(self.save_crop_as, "save_crop_as", ".tif")
         _set_combo(self.run_mode_combo, "run_mode", "Full pipeline")
         self.breaking_threshold_input.setText(config.get("breaking_threshold", "2.5"))
@@ -2788,6 +2850,7 @@ class MainWindow(QMainWindow):
             "watershed": self.method_watershed_radio,
         }.get(config.get("segmentation_method", "nuclogic"), self.method_nuclogic_radio).setChecked(True)
         self.flow3d_smooth_input.setText(config.get("flow3d_smooth", "0.4"))
+        _set_combo(self.downscale_combo, "downscale", "Off")
         self.ws_diameter_input.setText(config.get("watershed_diameter", ""))
         self.ws_k_object_input.setText(config.get("watershed_k_object", "12"))
         self.ws_min_rel_contrast_input.setText(config.get("watershed_min_rel_contrast", "0.25"))
@@ -2894,6 +2957,26 @@ class MainWindow(QMainWindow):
         self.phenotype_color_widget.setLayout(pheno_color_vlayout)
         self.phenotype_color_widget.setVisible(False)
         analysis_section.addWidget(self.phenotype_color_widget)
+
+        view_voxel_label_row = QHBoxLayout()
+        view_voxel_label_row.addWidget(QLabel("Voxel size override (Z / X / Y in µm):"))
+        view_voxel_label_row.addWidget(self._info_label(
+            "Only changes the scale in the Napari viewer; no files are modified.\n"
+            "Leave an axis blank to read it from the file."
+        ))
+        view_voxel_label_row.addStretch()
+        analysis_section.addLayout(view_voxel_label_row)
+        view_voxel_layout = QHBoxLayout()
+        self.view_voxel_inputs = {}
+        for axis in "ZXY":
+            view_voxel_layout.addWidget(QLabel(f"{axis}:"))
+            line_edit = QLineEdit()
+            line_edit.setPlaceholderText("auto")
+            line_edit.setMaximumWidth(90)
+            view_voxel_layout.addWidget(line_edit)
+            self.view_voxel_inputs[axis] = line_edit
+        view_voxel_layout.addStretch()
+        analysis_section.addLayout(view_voxel_layout)
 
         view_list = self._get_list_widget(self.view_data_sample_list)
         view_list.itemSelectionChanged.connect(self._update_phenotype_color_rows)
@@ -3115,6 +3198,13 @@ class MainWindow(QMainWindow):
             for name, combo in self._phenotype_color_combos.items()
         }
         channel_names, channel_colors = self.get_channel_settings_viewing()
+        try:
+            voxel_override = parse_override(
+                *(self.view_voxel_inputs[axis].text() for axis in "ZYX")
+            )
+        except ValueError as e:
+            self._viewer_error(str(e))
+            return
 
         self.view_button.setEnabled(False)
         self.view_status_label.setText("Loading data...")
@@ -3129,6 +3219,7 @@ class MainWindow(QMainWindow):
             show_phenotype_segmentations,
             phenotype_colors,
             self.selected_region_masks(),
+            voxel_override,
         )
         self.viewer_worker.data_loaded.connect(self._launch_napari_viewer)
         self.viewer_worker.error_occurred.connect(self._viewer_error)
@@ -3594,10 +3685,11 @@ class ViewerWorker(QThread):
     def __init__(
         self, selected, base_path, channel_names, channel_colors, show_segmentation,
         show_phenotype_segmentations=False, phenotype_colors=None,
-        show_region_masks=()
+        show_region_masks=(), voxel_override=None
     ):
         super().__init__()
         self.selected = selected
+        self.voxel_override = voxel_override
         self.base_path = base_path
         self.channel_names = channel_names
         self.channel_colors = channel_colors
@@ -3638,8 +3730,11 @@ class ViewerWorker(QThread):
 
                 # Lazy: napari reads slices on demand, so opening a sample in the
                 # viewer never pulls the whole movie into RAM.
-                movie, voxel_size, _, _ = load_image(
+                movie, voxel_size, _, metadata_missing = load_image(
                     os.path.join(self.base_path, sample, input_file)
+                )
+                voxel_size = resolve_voxel_size(
+                    voxel_size, self.voxel_override, metadata_missing
                 )
 
                 print(voxel_size)
@@ -3875,12 +3970,18 @@ class SegmentationWorker(QThread):
         segmentation_method="nuclogic",
         flow3d_smooth=0.4,
         watershed_settings=None,
+        downscale=1,
+        cropping_only=False,
+        save_fov=False,
     ):
         super().__init__()
         self._stop_requested = False
+        self.cropping_only = cropping_only
+        self.save_fov = save_fov
         self.segmentation_method = segmentation_method
         self.flow3d_smooth = flow3d_smooth
         self.watershed_settings = watershed_settings
+        self.downscale = downscale
         self.sample_path_list = sample_path_list
         self.index_offset = index_offset
         self.total_count = total_count if total_count is not None else len(sample_path_list)
@@ -3963,7 +4064,9 @@ class SegmentationWorker(QThread):
             start_time = datetime.now()
             # Watershed runs without Cellpose, so skip loading it (and torch)
             loaded_cell_model = (
-                load_model(self.cell_model_path) if self.segmentation_method != "watershed" else None
+                load_model(self.cell_model_path)
+                if self.segmentation_method != "watershed" and not self.cropping_only
+                else None
             )
 
             needs_auto_crop = (
@@ -4009,10 +4112,14 @@ class SegmentationWorker(QThread):
                                 manual_fixed=self.manual_crop_fixed,
                                 save_as=self.save_crop_as,
                                 user_voxel_size=self.user_voxel_size,
+                                save_fov=self.save_fov,
                             )
                             remove_stale_cropped_files(i, self.save_crop_as)
                         elif self.do_crop_sample:
                             print(f"Skipping crop for {i}: using its existing cropped file.")
+                        if self.cropping_only:
+                            print(f"Finished cropping sample {i}")
+                            continue
                         segment_organoid(
                             i,
                             loaded_cell_model,
@@ -4027,6 +4134,7 @@ class SegmentationWorker(QThread):
                             segmentation_method=self.segmentation_method,
                             flow3d_smooth=self.flow3d_smooth,
                             watershed_settings=self.watershed_settings,
+                            downscale=self.downscale,
                         )
 
                     # Statistics also measure the phenotype regions, so they run first.
